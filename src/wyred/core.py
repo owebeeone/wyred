@@ -40,11 +40,14 @@ from __future__ import annotations
 
 import itertools
 import re
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from .concepts import Concept
 
 _ORDER = itertools.count()
+_PACKAGE = Path(__file__).parent
 
 # Decision classes a LockGroup may cover (Gen4 section 2.5; mirrors the emit
 # contract's vocabulary — declared here so lock declarations are validated at
@@ -81,6 +84,9 @@ class ModellerError(Exception):
         super().__init__("%s: %s" % (code, msg))
         self.code = code
         self.msg = msg
+        # filled in on the way out, by whoever knows (see identity.problem)
+        self.subject: str = ""                  # role or demand id
+        self.source: Optional[Dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -128,12 +134,26 @@ def resolve_value(value: Any, inst: "Module") -> Any:
 # Marker declarations (harvested from class bodies; creation order preserved)
 # ---------------------------------------------------------------------------
 
+def _declared_at() -> Optional[Dict[str, Any]]:
+    """File and line of the declaration being made: the nearest caller outside
+    this package. The file is given with its folder, never as a full path, so
+    that output does not depend on where a checkout lives."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        path = Path(frame.f_code.co_filename)
+        if path.parent != _PACKAGE:
+            return {"file": "/".join(path.parts[-2:]), "line": frame.f_lineno}
+        frame = frame.f_back
+    return None
+
+
 class Decl:
     """Base of every marker declaration; carries a global creation order so
-    harvesting is deterministic across inheritance."""
+    harvesting is deterministic across inheritance, and the source line."""
 
     def __init__(self) -> None:
         self._order = next(_ORDER)
+        self.source = _declared_at()
 
 
 class ParamDecl(Decl):
@@ -531,6 +551,25 @@ def lock_group(name: str, covers: Tuple[str, ...], owner: str = "",
     return LockDecl(name, covers, owner=owner, sync_point=sync_point)
 
 
+class RenamedDecl(Decl):
+    def __init__(self, old: str, new: str):
+        super().__init__()
+        self.old = old
+        self.new = new
+
+
+def renamed(old: str, new: str) -> RenamedDecl:
+    """Records that a block of this module was renamed or moved, so its parts
+    keep their printed numbers and places: ``was_led = renamed("led_a",
+    "status_led")``. Names are paths inside this module ("core/led_a"). Without
+    this line the old parts count as removed and the new ones as added."""
+    for word in (old, new):
+        if not word or word.startswith("/") or word.endswith("/"):
+            raise ModellerError(
+                "BAD_RENAME", "renamed() takes two part paths, got %r" % word)
+    return RenamedDecl(old, new)
+
+
 class ChildDecl(Decl):
     def __init__(self, module_cls: Type["Module"], overrides: Dict[str, Any]):
         super().__init__()
@@ -746,7 +785,7 @@ class Refinement:
 __all__ = [
     "Module", "ModellerError", "Refinement",
     "param", "demand", "provide", "rail", "ground", "bond", "bus", "pool",
-    "mutual_exclusion", "lock_group", "use", "late", "pin", "bind",
+    "mutual_exclusion", "lock_group", "use", "late", "pin", "bind", "renamed",
     "near", "keepout", "edge", "thermal", "separation",
     "expect_rail", "expect_i2c_scan", "expect_current", "expect_signal",
     "MODULES", "INTENTS", "REFINEMENTS", "DECISION_CLASSES",
@@ -756,6 +795,6 @@ __all__ = [
     "BondDecl", "BusDecl", "PoolDecl", "MutexDecl", "LockDecl", "ChildDecl",
     "NearDecl", "KeepoutDecl", "EdgeDecl", "ThermalDecl", "SeparationDecl",
     "ExpectRailDecl", "ExpectI2cScanDecl", "ExpectCurrentDecl",
-    "ExpectSignalDecl",
+    "ExpectSignalDecl", "RenamedDecl",
     "PinOp", "BindOp", "Late", "Decl",
 ]

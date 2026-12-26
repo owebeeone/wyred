@@ -25,9 +25,12 @@ module, `wyred/src/wyred/paths.py`, driven by `wyred/src/wyred/emit.py`.
 | bom | `<name>.bom.json` | declared clean | `schemas/bom.schema.json` |
 | pinmap | `<name>.pinmap.json` | declared clean | `schemas/pinmap.schema.json` |
 | records | `<name>.records.json` | declared clean | `schemas/records.schema.json` |
+| numbers | `<name>.numbers.json` | declared clean | `schemas/numbers.schema.json` |
+| lock | `<name>.lock.json` | declared clean | `schemas/lock.schema.json` |
 
 An intent that **declares** it fails at layer 1 (a non-empty `expected_l1`)
-gets its `<name>.l1.json` and nothing else — no netlist, so no data paths. Its
+gets its `<name>.l1.json` and a `<name>.problems.json` — no netlist, so no data
+paths. Its
 `.l1.json` still carries the failing intent to the checker; whether the oracle
 *agrees* the layer 1 is bad is the harness gate's verdict, not emit's.
 
@@ -41,6 +44,7 @@ it:
 | baseline | `<name>.baseline.json` | declares a `freeze` that locks a group (any locked emit retains an external baseline) | `schemas/baseline.schema.json` |
 | connlock | `<name>.connlock.json` | freezes a group that **covers `connector_pinout`** (a subset of locked emits) | `schemas/connlock.schema.json` |
 | pinmapdiff | `<name>.pinmapdiff.json` | declares `incumbents` — an incumbent-seeded ECO re-solve | `schemas/pinmapdiff.schema.json` |
+| problems | `<name>.problems.json` | has something wrong with it (this one is found, not declared) | `schemas/problems.schema.json` |
 | lifecycle | `<name>.lifecycle.json` | declares a `fork` (a legal series fork off a locked parent) | `schemas/lifecycle.schema.json` |
 | cir | `<name>.cir` + `<name>.cir.json` | is **fully SPICE-modelled** or set `emit_spice` (the `.cir` deck is raw ngspice text and carries no schema by design; the `.cir.json` confession sidecar does) | `schemas/cir.schema.json` |
 
@@ -89,7 +93,8 @@ and Watchy revisions freeze a connector-pinout group and so have both. Only
 `watchy_v1_revb` forks, so only it has a `lifecycle`. Only the SPICE-modelled
 `intent_10_spice_divider` has a `.cir` deck.
 
-And a declared-failing intent gets its `.l1.json` alone:
+And a declared-failing intent gets its `.l1.json` and the report of what is
+wrong, and no more:
 
 <!-- cwd: wyred-examples -->
 <!-- pythonpath: wyred/src -->
@@ -98,7 +103,8 @@ $ OUT=$(mktemp -d)
 $ python3 -m wyred.emit --corpus-dir corpus --out "$OUT" >/dev/null
 $ ls "$OUT"/intent_03_addr_collision.*
 /tmp/.../intent_03_addr_collision.l1.json
-$ test $(ls "$OUT"/intent_03_addr_collision.* | wc -l) -eq 1
+/tmp/.../intent_03_addr_collision.problems.json
+$ test $(ls "$OUT"/intent_03_addr_collision.* | wc -l) -eq 2
 # expect: intent_03_addr_collision.l1.json
 ```
 

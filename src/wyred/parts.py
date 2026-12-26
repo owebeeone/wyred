@@ -90,6 +90,20 @@ class PartProto:
     ``derived``       the confession string for a ``generated`` proto (how
                       its value/topology was derived); required discipline,
                       defaulted by the resolver to name the realization.
+
+    Which part this is (dev-docs/ContractProposalPartIdentity.md):
+
+    ``name``          its name inside the role, by PURPOSE ("en_pullup",
+                      "IOVDD_10"); count only parts that are truly
+                      interchangeable. Every ``generated`` part needs one, and
+                      so does every further part of a role that has several:
+                      the one part without a name IS the role.
+    ``rule``          an optional group between role and name ("decouple"),
+                      for the parts one rule brings.
+    ``fitted``        True, False, or the variants it is fitted in.
+    ``part``          the parts-database record ("raspberry-pi/rp2040").
+    ``footprint``     the footprint record, when the part alone does not say.
+    ``external``      it leaves the case, so it needs protection.
     """
 
     value: str
@@ -109,6 +123,12 @@ class PartProto:
     refdes: Optional[str] = None
     generated: bool = False
     derived: str = ""
+    name: str = ""
+    rule: str = ""
+    fitted: Any = True
+    part: str = ""
+    footprint: str = ""
+    external: bool = False
 
 
 @dataclass
@@ -435,6 +455,7 @@ def _build_bridge_leg(role, pools) -> List[PartProto]:
                         iface_member=None),
                    term("VS", "passive")],
         power_pins=[("VCC", vdrv)], ground_pins=["GND"])
+    gdrv.name = "driver"
     return [nfet, gdrv]
 
 

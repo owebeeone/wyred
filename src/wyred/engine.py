@@ -51,6 +51,7 @@ from .core import (
     NearDecl, KeepoutDecl, EdgeDecl, ThermalDecl, SeparationDecl,
     PLACEMENT_SIDES,
     ExpectRailDecl, ExpectI2cScanDecl, ExpectCurrentDecl, ExpectSignalDecl,
+    RenamedDecl,
 )
 
 SOLVER_VERSION = "ga019-trivial-1"
@@ -130,6 +131,10 @@ class EmitResult:
     # authored form (subject + derived nominal/addresses + tolerances), carried
     # HERE and never in ``doc`` — the testplan emitter derives its checks block
     # from these + records + pin-map; the l1 document stays byte-identical.
+    renames: List[Tuple[str, str]] = field(default_factory=list)
+    sources: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # part-path renames, and the source line of every declaration by id. Like
+    # the bindings, these are never part of the layer-1 document.
 
     def to_json_str(self) -> str:
         return json.dumps(self.doc, indent=2, sort_keys=True) + "\n"
@@ -148,6 +153,9 @@ class _Ctx:
         self.placement: List[Dict[str, Any]] = []
         self.tests: List[Dict[str, Any]] = []
         self.locks: List[Dict[str, Any]] = []
+        self.renames: List[Tuple[str, str]] = []
+        self.sources: Dict[str, Dict[str, Any]] = {}  # id -> file and line
+        self.at: Optional[Dict[str, Any]] = None      # the line being read
 
     def bus_named(self, name: str) -> Optional[Dict[str, Any]]:
         for b in self.buses:
@@ -419,7 +427,15 @@ def _walk(inst: Module, path: str, enclosing_scope: str, ctx: _Ctx) -> None:
     children: List[Tuple[str, ChildDecl]] = []
 
     for name, d in decls:
+        ctx.at = d.source
+        if d.source and not isinstance(d, ParamDecl):
+            ctx.sources.setdefault("%s.%s" % (path, name) if path else name,
+                                   d.source)
         if isinstance(d, ParamDecl):
+            continue
+        if isinstance(d, RenamedDecl):
+            prefix = path.replace(".", "/") + "/" if path else ""
+            ctx.renames.append((prefix + d.old, prefix + d.new))
             continue
         if isinstance(d, ChildDecl):
             children.append((name, d))
@@ -632,6 +648,7 @@ def _walk(inst: Module, path: str, enclosing_scope: str, ctx: _Ctx) -> None:
             capabilities=caps, demands=dems))
 
     for name, d in children:
+        ctx.at = d.source
         overrides = {k: resolve_value(v, inst) for k, v in d.overrides.items()}
         child = d.module_cls(**overrides)
         child_path = "%s.%s" % (path, name) if path else name
@@ -1237,7 +1254,11 @@ def elaborate(intent_cls: Type[Module], doc_name: Optional[str] = None,
     """
     root = intent_cls()                       # law 2: zero-arg default
     ctx = _Ctx()
-    _walk(root, "", "", ctx)
+    try:
+        _walk(root, "", "", ctx)
+    except ModellerError as exc:
+        exc.source = exc.source or ctx.at
+        raise
 
     diags: List[Diagnostic] = []
     escalations: List[Dict[str, Any]] = []
@@ -1298,6 +1319,8 @@ def elaborate(intent_cls: Type[Module], doc_name: Optional[str] = None,
         spares=spares,
         bindings=bindings,
         test_declarations=sorted(ctx.tests, key=lambda t: t["id"]),
+        renames=ctx.renames,
+        sources=ctx.sources,
     )
 
 

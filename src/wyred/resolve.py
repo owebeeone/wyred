@@ -58,6 +58,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .core import ModellerError
+from .identity import Numbers, part_path
 from . import parts as lib
 
 
@@ -81,6 +82,7 @@ class ResolveResult:
     graph: Dict[str, Any]
     alloc: Dict[str, Any]
     alloc_wiring: List[Dict[str, Any]] = field(default_factory=list)
+    numbers: Dict[str, Any] = field(default_factory=dict)
 
     def graph_json_str(self) -> str:
         return json.dumps(self.graph, indent=2, sort_keys=True) + "\n"
@@ -201,10 +203,12 @@ class _Part:
     """One instantiated component under construction."""
 
     def __init__(self, refdes: str, proto: lib.PartProto,
-                 attrs: Dict[str, Any]):
+                 attrs: Dict[str, Any], path: str):
         self.refdes = refdes
+        self.path = path
         self.proto = proto
         self.comp: Dict[str, Any] = {
+            "path": path,
             "refdes": refdes,
             "kind": proto.kind,
             "value": proto.value,
@@ -214,47 +218,61 @@ class _Part:
             "logic_fn": proto.logic_fn,
         }
         self.comp["attrs"].update(attrs)
+        # written only when they say something; absent means fitted, no
+        # part chosen yet, and inside the case
+        if proto.fitted is not True:
+            self.comp["fitted"] = (proto.fitted if proto.fitted is False
+                                   else sorted(proto.fitted))
+        for key in ("part", "footprint", "external"):
+            if getattr(proto, key):
+                self.comp[key] = getattr(proto, key)
 
 
 class _Builder:
-    def __init__(self, dv: _DocView):
+    def __init__(self, dv: _DocView, numbers: Numbers):
         self.dv = dv
+        self.numbers = numbers
+        self._paths: set = set()
         self.components: List[Dict[str, Any]] = []
         self.parts_of_role: Dict[str, List[_Part]] = {}
         self.nets: Dict[str, Dict[str, Any]] = {}       # name -> net dict
         self.net_order: List[str] = []
         self.node_net: Dict[Tuple[str, str], str] = {}
         self.published: Dict[str, Any] = {}             # cross-obligation
-        self._refdes_seq: Dict[str, int] = {}
-        self._used_refdes: set = set()
         self.lowered_invariants: List[Dict[str, Any]] = []
 
     # -- components ------------------------------------------------------
-    def mint(self, proto: lib.PartProto, attrs: Dict[str, Any]) -> _Part:
-        if proto.refdes is not None:
-            # explicit identity (library back-annotation of a real board):
-            # honored verbatim, uniqueness enforced, never counter-minted.
-            refdes = proto.refdes
-        else:
-            n = self._refdes_seq.get(proto.prefix, 0) + 1
-            self._refdes_seq[proto.prefix] = n
-            refdes = "%s%d" % (proto.prefix, n)
-        if refdes in self._used_refdes:
+    def mint(self, proto: lib.PartProto, attrs: Dict[str, Any],
+             owner: str) -> _Part:
+        """One component. Its identity is its path; the refdes is looked up
+        (an explicit one from the library is honored verbatim)."""
+        if proto.generated and not proto.name:
             raise ModellerError(
-                "RESOLVE_REFDES_CLASH",
-                "refdes %r minted/declared twice — component identity must "
-                "be unique" % refdes)
-        self._used_refdes.add(refdes)
-        part = _Part(refdes, proto, attrs)
+                "PART_NAME_MISSING",
+                "a rule of %r brings a part (%s %s) without a name; name it "
+                "by its purpose" % (owner, proto.kind, proto.value))
+        path = part_path(owner, proto.rule, proto.name)
+        if path in self._paths:
+            raise ModellerError(
+                "PART_NAME_CLASH" if proto.name else "PART_NAME_MISSING",
+                "two parts of %r are both called %r; each needs its own name"
+                % (owner, path))
+        self._paths.add(path)
+        refdes = self.numbers.give(path, proto.prefix, proto.refdes)
+        part = _Part(refdes, proto, attrs, path)
         self.components.append(part.comp)
         return part
 
     def generate(self, proto: lib.PartProto, for_demand: str,
-                 derived: str = "") -> _Part:
+                 derived: str = "", *, name: str, rule: str = "",
+                 owner: str = "") -> _Part:
+        """A companion part an engine rule brings. ``owner`` is where its path
+        starts, when that is not the demand (a bus, for its pull-ups)."""
         attrs: Dict[str, Any] = {"for_demand": for_demand}
         if derived:
             attrs["derived"] = derived
-        part = self.mint(proto, attrs)
+        proto.generated, proto.name, proto.rule = True, name, rule
+        part = self.mint(proto, attrs, owner or for_demand)
         part.comp["authored"] = False
         return part
 
@@ -277,7 +295,10 @@ class _Builder:
                 raise ModellerError(
                     "RESOLVE_UNKNOWN_RAIL",
                     "no declared rail named %r" % rail_name)
-            self._new_net(rail_name, "power", float(rail["volts"]))
+            net = self._new_net(rail_name, "power", float(rail["volts"]))
+            for limit in ("max_v", "max_a"):     # ratings, when declared
+                if (rail.get("attrs") or {}).get(limit) is not None:
+                    net[limit] = float(rail["attrs"][limit])
         return rail_name
 
     def ground_net(self, ground: Dict[str, Any]) -> str:
@@ -343,12 +364,15 @@ def _iface_family(wanted: str, provided: str) -> bool:
 class _Resolver:
     def __init__(self, doc: Dict[str, Any], name: str,
                  bindings: Sequence[Tuple[str, str]],
-                 freeze: Sequence[str]):
+                 freeze: Sequence[str],
+                 numbers: Optional[Dict[str, Any]] = None,
+                 renames: Sequence[Tuple[str, str]] = ()):
         self.dv = _DocView(doc)
+        self.at = ""                # the role or bus being worked on
         self.name = name
         self.author_binds = dict(bindings)
         self.freeze = tuple(freeze)
-        self.b = _Builder(self.dv)
+        self.b = _Builder(self.dv, Numbers(numbers, renames))
         self.obligations: List[Tuple[str, Callable[[], bool],
                                      Callable[[], None]]] = []
         self.bind_provenance: Dict[str, str] = {}   # role -> solver|author
@@ -368,7 +392,12 @@ class _Resolver:
     # -- obligation plumbing ----------------------------------------------
     def _ob(self, label: str, run: Callable[[], None],
             ready: Optional[Callable[[], bool]] = None) -> None:
-        self.obligations.append((label, ready or (lambda: True), run))
+        at = self.at
+
+        def located():
+            self.at = at            # so that an error can say where it was
+            run()
+        self.obligations.append((label, ready or (lambda: True), located))
 
     def _run_fixpoint(self) -> None:
         """The FIXPOINT loop (do-not-repeat #1: no ordered passes). Every
@@ -481,11 +510,19 @@ class _Resolver:
 
     # -- binding (the ladder applied to parts) -----------------------------
     def _bind_roles(self) -> None:
+        # every role's parts first: a number the library fixes for one part
+        # must never be handed to another part that comes before it
+        realizations = {}
         for role in self.dv.roles:
-            rid = role["id"]
-            pools = sorted(self.dv.pools_of_role.get(rid, []),
-                           key=lambda p: p["name"])
-            realization = lib.parts_for(role, pools)
+            rid = self.at = role["id"]
+            realizations[rid] = lib.parts_for(role, sorted(
+                self.dv.pools_of_role.get(rid, []), key=lambda p: p["name"]))
+        self.b.numbers.reserve(
+            p.refdes for r in realizations.values() if r is not None
+            for p in r.parts if p.refdes is not None)
+        for role in self.dv.roles:
+            rid = self.at = role["id"]
+            realization = realizations[rid]
             author = self.author_binds.pop(rid, None)
             if realization is None:
                 if author is not None:
@@ -519,10 +556,10 @@ class _Resolver:
                         "derived": p.derived
                         or "library realization of role %s" % rid,
                     }
-                    part = self.b.mint(p, attrs)
+                    part = self.b.mint(p, attrs, rid)
                     part.comp["authored"] = False
                 else:
-                    part = self.b.mint(p, {"l1_role": rid})
+                    part = self.b.mint(p, {"l1_role": rid}, rid)
                 parts.append(part)
             self.b.parts_of_role[rid] = parts
 
@@ -590,7 +627,7 @@ class _Resolver:
 
     # -- obligations: one bound role --------------------------------------
     def _plan_role(self, role: Dict[str, Any]) -> None:
-        rid = role["id"]
+        rid = self.at = role["id"]
         parts = self._role_parts(rid)
 
         for part in parts:
@@ -813,7 +850,10 @@ class _Resolver:
                 rail = res.split(":", 1)[1].split(" ")[0]
                 cap = self.b.generate(_cap_proto(lib.DECOUPLING_VALUE),
                                       for_demand=did,
-                                      derived="decoupling for %s" % did)
+                                      derived="decoupling for %s" % did,
+                                      rule="decouple", name=str(
+                                          d["attrs"]["companions"][:k]
+                                          .count(comp) + 1))
                 self.b.attach(self.b.rail_net(rail), (cap.refdes, "1"))
                 self.b.attach(self._ground_for_role(role), (cap.refdes, "2"))
             self._ob("decoupling %s" % did, run)
@@ -854,12 +894,14 @@ class _Resolver:
             self.b.attach(boot, (drv.refdes, "VB"))
             dio = self.b.generate(
                 _diode_proto(lib.BOOTSTRAP_DIODE_VALUE), for_demand=did,
-                derived="bootstrap diode for %s" % did)
+                derived="bootstrap diode for %s" % did,
+                rule="bootstrap", name="diode")
             self.b.attach(self.b.rail_net(rail), (dio.refdes, "A"))
             self.b.attach(boot, (dio.refdes, "K"))
             cap = self.b.generate(
                 _cap_proto(lib.BOOTSTRAP_CAP_VALUE), for_demand=did,
-                derived="bootstrap cap for %s" % did)
+                derived="bootstrap cap for %s" % did,
+                rule="bootstrap", name="cap")
             self.b.attach(boot, (cap.refdes, "1"))
             self.b.attach(src_net, (cap.refdes, "2"))
             # the driver's VS pin rides the same source node
@@ -868,6 +910,8 @@ class _Resolver:
 
     def _plan_cap_companion(self, role, cap, comp: str, k: int) -> None:
         rid = role["id"]
+        # its place among this capability's companions of the same kind
+        nth = str(cap["attrs"]["companions"][:k].count(comp) + 1)
         if comp == "input_cap":
             def run_in():
                 dem = None
@@ -883,7 +927,8 @@ class _Resolver:
                 rail = res.split(":", 1)[1].split(" ")[0]
                 c = self.b.generate(_cap_proto(lib.LDO_INPUT_CAP_VALUE),
                                     for_demand=rid,
-                                    derived="input cap for %s" % rid)
+                                    derived="input cap for %s" % rid,
+                                    rule="input_cap", name=nth)
                 self.b.attach(self.b.rail_net(rail), (c.refdes, "1"))
                 self.b.attach(self._ground_for_role(role), (c.refdes, "2"))
             self._ob("input_cap %s" % rid, run_in)
@@ -891,7 +936,8 @@ class _Resolver:
             def run_out():
                 c = self.b.generate(_cap_proto(lib.LDO_OUTPUT_CAP_VALUE),
                                     for_demand=rid,
-                                    derived="output cap for %s" % rid)
+                                    derived="output cap for %s" % rid,
+                                    rule="output_cap", name=nth)
                 self.b.attach(self.b.rail_net(cap["rail"]), (c.refdes, "1"))
                 self.b.attach(self._ground_for_role(role), (c.refdes, "2"))
             self._ob("output_cap %s" % rid, run_out)
@@ -913,7 +959,8 @@ class _Resolver:
                             "2*(%g-%g) = %gpF" % (
                                 k, rid,
                                 float(part.proto.attrs["cl_pf"]),
-                                float(part.proto.attrs["cstray_pf"]), pf))
+                                float(part.proto.attrs["cstray_pf"]), pf),
+                    rule="load_cap", name=sig)
                 node = (part.refdes, unit[sig])
                 net = self.b.node_net.get(node)
                 if net is None:
@@ -930,6 +977,7 @@ class _Resolver:
 
     # -- bus companions -----------------------------------------------------
     def _plan_bus(self, bus: Dict[str, Any]) -> None:
+        self.at = bus["name"]
         for comp in (bus.get("attrs", {}) or {}).get("companions", []):
             if comp != "i2c_pullup_pair":
                 raise ModellerError(
@@ -982,7 +1030,8 @@ class _Resolver:
                           bname, rail))
             for member in lib.BUS_MEMBERS.get(bus.get("iface", ""), ()):
                 r = self.b.generate(_res_proto(ohms), for_demand=attached[0],
-                                    derived=derived)
+                                    derived=derived, owner=bname,
+                                    rule="pullup", name=member)
                 self.b.attach(self.b.bus_net(bname, member), (r.refdes, "1"))
                 self.b.attach(self.b.rail_net(rail), (r.refdes, "2"))
         return run
@@ -1184,11 +1233,13 @@ class _Resolver:
                 ngate = self.b.generate(
                     _gate_proto("not", "SN74LVC1G04"),
                     for_demand=anchor_role,
-                    derived="interlock NOT for %s" % rid)
+                    derived="interlock NOT for %s" % rid,
+                    rule="interlock", name="not_%s" % rid.rsplit(".", 1)[-1])
                 agate = self.b.generate(
                     _gate_proto("and", "SN74LVC1G08"),
                     for_demand=anchor_role,
-                    derived="interlock AND for %s" % rid)
+                    derived="interlock AND for %s" % rid,
+                    rule="interlock", name="and_%s" % rid.rsplit(".", 1)[-1])
                 self.b.attach(cmd_net[other], (ngate.refdes, "A"))
                 ncmd = self.b.signal_net("NCMD.%s" % rid)
                 self.b.attach(ncmd, (ngate.refdes, "Y"))
@@ -1424,7 +1475,7 @@ class _Resolver:
         bound_parts = {}
         for rid, parts in sorted(self.b.parts_of_role.items()):
             bound_parts[rid] = [
-                {"refdes": p.refdes, "part": p.comp["value"],
+                {"path": p.path, "refdes": p.refdes, "part": p.comp["value"],
                  "chosen_by": self.bind_provenance.get(rid, "solver")}
                 for p in parts]
             if len(parts) == 1:
@@ -1456,13 +1507,14 @@ class _Resolver:
             "connector_pinout": connector_rows,
         }
         return ResolveResult(name=self.name, l1=l1_out, graph=graph,
-                             alloc=alloc, alloc_wiring=alloc_wiring)
+                             alloc=alloc, alloc_wiring=alloc_wiring,
+                             numbers=self.b.numbers.table(self.name))
 
     @staticmethod
     def _net_json(net: Dict[str, Any]) -> Dict[str, Any]:
         d = {"name": net["name"], "kind": net["kind"],
              "voltage": net["voltage"], "nodes": list(net["nodes"])}
-        for opt in ("ground_kind", "ground_role", "bond"):
+        for opt in ("ground_kind", "ground_role", "bond", "max_v", "max_a"):
             if net.get(opt) is not None:
                 d[opt] = net[opt]
         return d
@@ -1506,14 +1558,22 @@ def _gate_proto(fn: str, value: str) -> lib.PartProto:
 
 def resolve(l1_doc: Dict[str, Any], name: str,
             bindings: Sequence[Tuple[str, str]] = (),
-            freeze: Sequence[str] = ()) -> ResolveResult:
+            freeze: Sequence[str] = (),
+            numbers: Optional[Dict[str, Any]] = None,
+            renames: Sequence[Tuple[str, str]] = ()) -> ResolveResult:
     """Resolve one layer-1 document (the emitted JSON dict — the model IR)
     into its bound layer-2 netlist + allocation artifact. ``bindings`` are
     the layer-2 refinement's role->part binds (author policy; the solver
     binds every other bindable role); ``freeze`` names lock groups fired at
-    this netlist emit. Deterministic: two calls on the same inputs produce
-    byte-identical artifacts."""
-    return _Resolver(l1_doc, name, bindings, freeze).run()
+    this netlist emit; ``numbers`` is the saved path -> number map and
+    ``renames`` the declared part-path renames. Deterministic: two calls on the
+    same inputs produce byte-identical artifacts."""
+    resolver = _Resolver(l1_doc, name, bindings, freeze, numbers, renames)
+    try:
+        return resolver.run()
+    except ModellerError as exc:
+        exc.subject = exc.subject or resolver.at
+        raise
 
 
 __all__ = ["resolve", "ResolveResult"]

@@ -96,10 +96,17 @@ def check_artifact(out_dir: Path, name: str):
         rebuilt["testplan"] = datapaths.json_str(
             datapaths.build_testplan(name, tp_disk.get("declarations", []),
                                      records_doc, pinmap_doc))
-    mismatched = []
+    # every file of one design names the same release; the primaries say which
+    release = g_d.get("release")
+    mismatched = [] if release and a_d.get("release") == release \
+        and l_d.get("release") == release else ["release"]
+
+    def stamped(text: str) -> str:
+        return datapaths.json_str(dict(json.loads(text), release=release))
+
     for path_name, want in rebuilt.items():
         got = (out_dir / ("%s.%s.json" % (name, path_name))).read_text()
-        if want != got:
+        if stamped(want) != got:
             mismatched.append(path_name)
     # .cir + its .cir.json sidecar re-derive from (l2, alloc) ALONE — the spice
     # models ride the L2 at resolve (§7), so the deck is a pure function of the
@@ -112,7 +119,7 @@ def check_artifact(out_dir: Path, name: str):
         deck, sidecar = datapaths.build_cir(name, g_d, a_d)
         if deck != (out_dir / ("%s.cir" % name)).read_text():
             mismatched.append("cir")
-        if (datapaths.json_str(sidecar)
+        if (stamped(datapaths.json_str(sidecar))
                 != (out_dir / ("%s.cir.json" % name)).read_text()):
             mismatched.append("cir.json")
     return mismatched

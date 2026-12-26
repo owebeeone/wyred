@@ -34,6 +34,13 @@
                               fired a group covering connector_pinout gets
                               its lock gate recorded in
                               <out>/<name>.connlock.json.
+``... --save NAME``           also save NAME's number map and lock beside
+                              its source (<corpus>/<NAME>.numbers.json and
+                              .lock.json); later builds then give the same
+                              numbers and stop if a tool or part changed.
+``... --update-lock``         accept what changed since the lock was saved.
+``... --parts-db DIR``        fingerprint the parts-database records used.
+``... --finished``            a part with no chosen record is an error.
 ``... --list``                show what discovery found (intents,
                               refinements, and every registered module).
 ``... --exemplify <ModuleName>``
@@ -67,6 +74,7 @@ from pathlib import Path
 
 from wyred import (INTENTS, MODULES, REFINEMENTS, ModellerError,
                    elaborate, exemplify, resolve)
+from wyred import identity
 from wyred import paths as datapaths
 
 
@@ -328,7 +336,54 @@ def check_lock_violations(baseline, l1):
     return out
 
 
-def emit_artifacts(emitted, out_dir: Path) -> int:
+def _saved(corpus_dir, name: str, kind: str):
+    """A map or lock saved beside the source, or None."""
+    path = Path(corpus_dir) / ("%s.%s.json" % (name, kind)) \
+        if corpus_dir else None
+    if path is None or not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _stamped(text: str, release: str) -> str:
+    """The same document, saying which release it belongs to."""
+    doc = json.loads(text)
+    doc["release"] = release
+    return json.dumps(doc, indent=2, sort_keys=True) + "\n"
+
+
+#: Made of the board itself, so a footprint is all they need.
+_BARE = ("test_point", "fiducial", "mechanical")
+
+
+def _problems(res, exc=None, graph=None, finished=False):
+    """Everything found about one design, in the shared problem format."""
+    found = []
+    if exc is not None:
+        found.append(identity.problem(
+            exc.code, exc.msg, rules=[exc.subject] if exc.subject else [],
+            source=exc.source or (res and identity.source_of(
+                exc.subject, res.sources))))
+    for d in res.diagnostics if res else []:
+        found.append(identity.problem(
+            d.code, d.msg, rules=d.subjects,
+            source=identity.source_of(d.subjects[0], res.sources)
+            if d.subjects else None))
+    if finished:
+        for c in (graph or {}).get("components", []):
+            bare = c["kind"] in _BARE and c.get("footprint")
+            if c.get("fitted") is not False and not c.get("part") and not bare:
+                owner = c["attrs"].get("l1_role") or c["attrs"].get(
+                    "for_demand", "")
+                found.append(identity.problem(
+                    "PART_NOT_CHOSEN", "%s (%s) names no parts-database "
+                    "record" % (c["refdes"], c["value"]), parts=[c["path"]],
+                    source=identity.source_of(owner, res.sources)))
+    return found
+
+
+def emit_artifacts(emitted, out_dir: Path, corpus_dir=None, parts_db=None,
+                   update_lock=False, save=(), finished=False) -> int:
     """Resolve every DECLARED-clean layer 1 to layer 2 and write every
     emit-time artifact (netlist + the M3 BOM/pin-map/records data paths,
     external lock baselines, ECO pin-map diffs, fork lifecycle records,
@@ -362,6 +417,18 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
     print("\n== emit: layer 1 -> layer 2 (resolver + data paths) ==")
     for name, res, deterministic, freeze, incumbents, fork in emitted:
         expected_codes, _expect_esc = _expectations(name)
+        release = ""
+        # a report from an earlier build must not outlive its problem
+        (out_dir / ("%s.problems.json" % name)).unlink(missing_ok=True)
+
+        def write(kind: str, text: str) -> None:
+            (out_dir / ("%s.%s.json" % (name, kind))).write_text(
+                _stamped(text, release))
+
+        def report(found) -> None:
+            if found:
+                write("problems", json.dumps(
+                    identity.problems_doc(name, found)))
 
         # ---- the M2 data path: only a DECLARED-clean layer 1 earns a ------
         # netlist (an intent declaring expected layer-1 codes fails at L1
@@ -370,27 +437,59 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
         wants_l2 = not expected_codes
         if wants_l2:
             try:
-                rr1 = resolve(res.doc, name, bindings=res.bindings,
-                              freeze=freeze)
-                rr2 = resolve(res.doc, name, bindings=res.bindings,
-                              freeze=freeze)
+                saved = _saved(corpus_dir, name, "numbers")
+                rr1, rr2 = (resolve(
+                    res.doc, name, bindings=res.bindings, freeze=freeze,
+                    numbers=saved, renames=res.renames) for _ in range(2))
+                lock = identity.make_lock(
+                    name, rr1.graph, _saved(corpus_dir, name, "lock"),
+                    parts_db, accept_changes=update_lock)
             except ModellerError as exc:
                 failures += 1
                 print("FAIL %-28s resolver refused: %s" % (name, exc))
-                (out_dir / ("%s.l1.json" % name)).write_text(
-                    res.to_json_str())
+                release = identity.release_of(
+                    res.doc, None, res.test_declarations,
+                    identity.make_lock(name, None))
+                write("l1", res.to_json_str())
+                report(_problems(res, exc))
                 continue
+            release = identity.release_of(
+                rr1.l1, rr1.graph, res.test_declarations, lock)
+            write("numbers", json.dumps(rr1.numbers))
+            write("lock", json.dumps(lock))
+            if name in save:
+                for kind, doc in (("numbers", rr1.numbers), ("lock", lock)):
+                    (Path(corpus_dir) / ("%s.%s.json" % (name, kind))) \
+                        .write_text(datapaths.json_str(doc))
+                print("       saved %s.numbers.json and %s.lock.json"
+                      % (name, name))
+            found = _problems(res, graph=rr1.graph, finished=finished)
+            report(found)
+            missing = [p for p in found if p["code"] == "PART_NOT_CHOSEN"]
+            if missing:
+                failures += 1
+                print("FAIL %-28s %d part(s) name no parts-database record"
+                      % (name, len(missing)))
+            if saved:
+                new = sorted(set(rr1.numbers["numbers"])
+                             - set(identity.Numbers(
+                                 saved, res.renames).known))
+                gone = sorted(set(rr1.numbers.get("unused", {}))
+                              - set(saved.get("unused", {})))
+                for word, paths in (("new", new), ("removed", gone)):
+                    if paths:
+                        print("       %s since the saved numbers: %s"
+                              % (word, ", ".join(paths)))
             l2_det = (rr1.graph_json_str() == rr2.graph_json_str()
                       and rr1.alloc_json_str() == rr2.alloc_json_str()
-                      and rr1.l1_json_str() == rr2.l1_json_str())
+                      and rr1.l1_json_str() == rr2.l1_json_str()
+                      and rr1.numbers == rr2.numbers)
 
             # artifacts: the (possibly freeze-updated) L1, the netlist, the
             # stamped allocation record — all from THIS emit
-            (out_dir / ("%s.l1.json" % name)).write_text(rr1.l1_json_str())
-            (out_dir / ("%s.l2.json" % name)).write_text(
-                rr1.graph_json_str())
-            (out_dir / ("%s.alloc.json" % name)).write_text(
-                rr1.alloc_json_str())
+            write("l1", rr1.l1_json_str())
+            write("l2", rr1.graph_json_str())
+            write("alloc", rr1.alloc_json_str())
 
             # ---- M3 secondary data paths: BOM / pin-map / records --------
             # (the SAME emit, resolved twice: every path must be
@@ -408,12 +507,9 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                 and datapaths.json_str(records) == datapaths.json_str(
                     datapaths.build_records(name, rr2.l1, rr2.alloc)))
             l2_det = l2_det and paths_det
-            (out_dir / ("%s.bom.json" % name)).write_text(
-                datapaths.json_str(bom))
-            (out_dir / ("%s.pinmap.json" % name)).write_text(
-                datapaths.json_str(pinmap))
-            (out_dir / ("%s.records.json" % name)).write_text(
-                datapaths.json_str(records))
+            write("bom", datapaths.json_str(bom))
+            write("pinmap", datapaths.json_str(pinmap))
+            write("records", datapaths.json_str(records))
 
             # ---- placement data path: L1-derived, only-when-declared -------
             # (the .connlock.json/.baseline.json only-when-applicable
@@ -427,8 +523,7 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                         != datapaths.json_str(
                             datapaths.build_placement(name, rr2.l1))):
                     l2_det = False
-                (out_dir / ("%s.placement.json" % name)).write_text(
-                    datapaths.json_str(placement))
+                write("placement", datapaths.json_str(placement))
 
             # ---- testplan data path: derived checks, only-when-declared ----
             # (proposal section 3: the elaborated declarations ride on the
@@ -449,8 +544,7 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                             name, res.test_declarations,
                             records2, pinmap2))):
                     l2_det = False
-                (out_dir / ("%s.testplan.json" % name)).write_text(
-                    datapaths.json_str(testplan))
+                write("testplan", datapaths.json_str(testplan))
 
             # ---- SPICE .cir data path: gated, only-when-modelled-or- --------
             # requested (WyredSpiceContract §0/§6). build_cir is a PURE
@@ -471,8 +565,7 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                         != datapaths.json_str(sidecar2)):
                     l2_det = False
                 (out_dir / ("%s.cir" % name)).write_text(deck)
-                (out_dir / ("%s.cir.json" % name)).write_text(
-                    datapaths.json_str(sidecar))
+                write("cir", datapaths.json_str(sidecar))
 
             resolved[name] = rr1
             pinmaps[name] = pinmap
@@ -489,8 +582,7 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                 # harness gate, consumed by paths.check_connector_locks.
                 baseline["connector_pinout"] = [
                     dict(r) for r in rr1.alloc.get("connector_pinout", [])]
-                (out_dir / ("%s.baseline.json" % name)).write_text(
-                    json.dumps(baseline, indent=2, sort_keys=True) + "\n")
+                write("baseline", json.dumps(baseline))
                 baselines[name] = baseline
 
             if not l2_det:
@@ -508,8 +600,7 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                     rr1.alloc["allocation"]["entries"])
                 pdiff["incumbents"] = incumbents
                 pdiff["minimal_disturbance_violations"] = sticky_viols
-                (out_dir / ("%s.pinmapdiff.json" % name)).write_text(
-                    datapaths.json_str(pdiff))
+                write("pinmapdiff", datapaths.json_str(pdiff))
                 if sticky_viols:
                     failures += 1
                     print("FAIL %-28s incumbent re-solve disturbed sticky "
@@ -567,8 +658,7 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                         legal == []
                         and "SERIES_UNJUSTIFIED" in t1_codes
                         and "LOCK_VIOLATION" in t2_codes)
-                    (out_dir / ("%s.lifecycle.json" % name)).write_text(
-                        datapaths.json_str(lifecycle))
+                    write("lifecycle", datapaths.json_str(lifecycle))
                     if not lifecycle["ok"]:
                         failures += 1
                         print("FAIL %-28s lifecycle: legal=%s tamper1=%s "
@@ -636,8 +726,7 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                               and "CONNECTOR_LOCK_VIOLATION" in t1c
                               and "CONNECTOR_SERIES_UNJUSTIFIED" in t2c
                               and parent_ok)
-                (out_dir / ("%s.connlock.json" % name)).write_text(
-                    datapaths.json_str(conn))
+                write("connlock", datapaths.json_str(conn))
                 if not conn["ok"]:
                     failures += 1
                     print("FAIL %-28s connector-pinout lock gate: %s"
@@ -650,13 +739,16 @@ def emit_artifacts(emitted, out_dir: Path) -> int:
                              name))
         else:
             # no netlist for a failing layer 1 — write the L1 artifact only
-            (out_dir / ("%s.l1.json" % name)).write_text(res.to_json_str())
+            release = identity.release_of(
+                res.doc, None, res.test_declarations,
+                identity.make_lock(name, None))
+            write("l1", res.to_json_str())
+            report(_problems(res))
             # placement is an L1-only assertion (no L2 lowering in v0), so a
             # layer 1 that fails the oracle still carries its declared
             # placement intent to the checker — emit it from the same L1.
             if res.doc.get("placement"):
-                (out_dir / ("%s.placement.json" % name)).write_text(
-                    datapaths.json_str(
+                write("placement", datapaths.json_str(
                         datapaths.build_placement(name, res.doc)))
 
         l2_note = "" if wants_l2 else "  L2=(none: fails at L1 by design)"
@@ -680,6 +772,14 @@ def main(argv=None) -> int:
                     help="show discovered intents/refinements/modules")
     ap.add_argument("--out", default="out",
                     help="output directory (default: ./out)")
+    ap.add_argument("--save", action="append", default=[], metavar="NAME",
+                    help="save NAME's numbers and lock beside its source")
+    ap.add_argument("--update-lock", action="store_true",
+                    help="accept tools and parts that changed since the lock")
+    ap.add_argument("--parts-db", type=Path, metavar="DIR",
+                    help="the parts database (the folder with components/)")
+    ap.add_argument("--finished", action="store_true",
+                    help="refuse a design whose parts are not all chosen")
     ap.add_argument("--exemplify", metavar="MODULE",
                     help="render one registered module standalone (law 2)")
     args = ap.parse_args(argv)
@@ -713,11 +813,24 @@ def main(argv=None) -> int:
         return 0
 
     out_dir = Path(args.out)
-    emitted = _emit_all()
+    try:
+        emitted = _emit_all()
+    except ModellerError as exc:
+        where = " (%s line %d)" % (exc.source["file"], exc.source["line"]) \
+            if exc.source else ""
+        print("FAIL: %s%s" % (exc, where), file=sys.stderr)
+        return 1
+    unknown = sorted(set(args.save) - {e[0] for e in emitted})
+    if unknown:
+        print("--save: no design named %s" % ", ".join(unknown),
+              file=sys.stderr)
+        return 2
     print("elaborated %d document(s); artifacts land in %s"
           % (len(emitted), out_dir))
 
-    failures = emit_artifacts(emitted, out_dir)
+    failures = emit_artifacts(
+        emitted, out_dir, corpus_dir=args.corpus_dir, parts_db=args.parts_db,
+        update_lock=args.update_lock, save=args.save, finished=args.finished)
     print("\nRESULT: %s (%d artifact(s), %d failure(s))"
           % ("PASS" if failures == 0 else "FAIL", len(emitted), failures))
     return 0 if failures == 0 else 1

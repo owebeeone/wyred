@@ -17,6 +17,10 @@ verdicts — it ends at artifacts on disk. Source:
 |---|---|---|---|
 | `--corpus-dir <dir>` | yes | — | directory of corpus modules; every `*.py` in it is imported, and importing is registering |
 | `--out <dir>` | no | `./out` | output directory for the emitted artifact tree |
+| `--save <Name>` | no | — | also save that design's printed numbers and lock beside its source, as `<Name>.numbers.json` and `<Name>.lock.json`; see [below](#numbers-and-locks). May be repeated |
+| `--parts-db <dir>` | no | — | the parts database (wyred-parts `db/`), so that the lock can fingerprint every record used |
+| `--update-lock` | no | — | accept tools and part records that changed since the saved lock |
+| `--finished` | no | — | refuse a design in which a fitted part names no database record |
 | `--list` | no | — | print what discovery found (intents, refinements, every registered module) and exit; see [below](#list) |
 | `--exemplify <Module>` | no | — | render one registered module standalone with zero args and print its fragment JSON; see [below](#exemplify) |
 
@@ -48,6 +52,29 @@ layer 1, a broken law-2 sweep, a lifecycle/lock/incumbency inconsistency — not
 an oracle verdict. Whether the layer-1 oracle *agrees* with an intent's
 declaration is the harness gate's job, not emit's
 (`wyred-harness/harness/gate.py`).
+
+## Numbers and locks
+
+A part's identity is its **path**: the blocks it is in, the rule that made it
+and its name there, such as `core/chip/decouple/IOVDD_10`. A rule that brings
+several parts must name each one (`PART_NAME_MISSING`, `PART_NAME_CLASH`).
+
+The printed number (`C6`) is a label for people. Once `<Name>.numbers.json` is
+saved beside the source, a part keeps its number when other parts come and go; a
+new part gets the next free one, and a removed part's number is not used again.
+To move a block without losing its numbers, declare
+`moved = renamed("old", "new")` in the design. To number a board afresh:
+
+```
+python3 -m wyred.numbers renumber <Name>.numbers.json [--order FILE] [--keep PATH]
+```
+
+`<Name>.lock.json` records the tool versions and part records of a build. With a
+saved lock, a build made with anything else stops with `LOCK_CHANGED`. Every file
+of one build carries the same `release`, a fingerprint of the design and its lock.
+
+Everything found wrong is also written to `<name>.problems.json`: a code, the
+parts and rules involved, and the source line.
 
 ## Example
 

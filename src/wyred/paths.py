@@ -62,22 +62,26 @@ def build_bom(name: str, graph: Dict[str, Any],
     (kind, value, authored) group; refdes listed; derivation confessions
     (``attrs.derived``) carried per refdes so a derived value never loses
     its arithmetic."""
-    groups: Dict[Tuple[str, str, bool], List[Dict[str, Any]]] = {}
+    # what is bought and whether it is fitted also separate lines; each is on
+    # the line only when the component says it
+    said = ("fitted", "part", "footprint")
+    groups: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
     for c in graph.get("components", []):
-        key = (c.get("kind", ""), c.get("value", ""), bool(c.get("authored")))
+        key = (c.get("kind", ""), c.get("value", ""), bool(c.get("authored")),
+               json.dumps({k: c[k] for k in said if k in c}, sort_keys=True))
         groups.setdefault(key, []).append(c)
 
     line_items = []
-    for (kind, value, authored) in sorted(
-            groups, key=lambda k: (k[0], k[1], not k[2])):
-        comps = sorted(groups[(kind, value, authored)],
-                       key=lambda c: c["refdes"])
+    for key in sorted(groups, key=lambda k: (k[0], k[1], not k[2], k[3])):
+        kind, value, authored, extra = key
+        comps = sorted(groups[key], key=lambda c: c["refdes"])
         item: Dict[str, Any] = {
             "kind": kind,
             "value": value,
             "authored": authored,
             "qty": len(comps),
             "refdes": [c["refdes"] for c in comps],
+            **json.loads(extra),
         }
         derived = {c["refdes"]: c["attrs"]["derived"] for c in comps
                    if isinstance(c.get("attrs"), dict)
@@ -129,6 +133,7 @@ def build_pinmap(name: str, graph: Dict[str, Any], alloc: Dict[str, Any],
             })
         attrs = c.get("attrs") or {}
         entry: Dict[str, Any] = {
+            "path": c["path"],
             "refdes": c["refdes"],
             "kind": c.get("kind", ""),
             "value": c.get("value", ""),
